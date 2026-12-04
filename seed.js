@@ -20,7 +20,7 @@ function hashPassword(password) {
     }
 
     for (const c of CARS) {
-        const category = await Category.findOneAndUpdate({ name: c.type }, { $setOnInsert: { name: c.type } }, { upsert: true, new: true });
+        const category = await Category.findOneAndUpdate({ name: c.type }, { $setOnInsert: { name: c.type } }, { upsert: true, returnDocument: "after" });
         await Car.updateOne({ id: c.id }, { $setOnInsert: { id: c.id, name: c.name, category: category._id, price: c.price, rent: c.rent, image: c.image } }, { upsert: true });
     }
 

@@ -36,13 +36,13 @@ async function main() {
     const rawCars = db.collection("cars");
     const types = (await rawCars.distinct("type")).filter(Boolean);
     for (const name of types) {
-        const cat = await Category.findOneAndUpdate({ name }, { $setOnInsert: { name } }, { upsert: true, new: true });
+        const cat = await Category.findOneAndUpdate({ name }, { $setOnInsert: { name } }, { upsert: true, returnDocument: "after" });
         const r = await rawCars.updateMany({ type: name, category: { $exists: false } }, { $set: { category: cat._id } });
         if (r.modifiedCount) console.log(`Category "${name}": linked ${r.modifiedCount} car(s)`);
     }
     const noCategory = await rawCars.countDocuments({ category: { $exists: false } });
     if (noCategory) {
-        const cat = await Category.findOneAndUpdate({ name: "Other" }, { $setOnInsert: { name: "Other" } }, { upsert: true, new: true });
+        const cat = await Category.findOneAndUpdate({ name: "Other" }, { $setOnInsert: { name: "Other" } }, { upsert: true, returnDocument: "after" });
         await rawCars.updateMany({ category: { $exists: false } }, { $set: { category: cat._id } });
         console.log(`${noCategory} car(s) had no type, put in "Other"`);
     }
@@ -89,7 +89,7 @@ async function main() {
             if (kind === "test_drive") b.time = r.detail;
             if (kind === "purchase") b.paymentMethod = r.detail;
 
-            const booking = await Booking.findOneAndUpdate({ legacyKey: key }, { $setOnInsert: Object.assign(b, stamps) }, { upsert: true, new: true, timestamps: false });
+            const booking = await Booking.findOneAndUpdate({ legacyKey: key }, { $setOnInsert: Object.assign(b, stamps) }, { upsert: true, returnDocument: "after", timestamps: false });
             nb++;
             if (kind !== "test_drive") {
                 await Payment.updateOne({ legacyKey: key }, { $setOnInsert: Object.assign({

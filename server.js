@@ -114,7 +114,7 @@ async function findClient(w) {
     return Client.findOneAndUpdate(
         { phone: w.phone },
         Object.assign({ $setOnInsert: { name: w.name } }, Object.keys(set).length ? { $set: set } : {}),
-        { upsert: true, new: true }
+        { upsert: true, returnDocument: "after" }
     );
 }
 
@@ -484,7 +484,7 @@ app.post("/api/cars", requireRole("admin"), route(async (req, res) => {
     const category = await Category.findOneAndUpdate(
         { name: typeName },
         { $setOnInsert: { name: typeName } },
-        { upsert: true, new: true }
+        { upsert: true, returnDocument: "after" }
     );
 
     const lastCar = await Car.findOne().sort({ id: -1 }).select("id").lean();
