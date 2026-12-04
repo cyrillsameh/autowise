@@ -6,7 +6,9 @@
   "scripts": {
     "start": "node server.js",
     "migrate": "node migrate.js",
-    "seed": "node seed.js"
+    "seed": "node seed.js",
+    "build": "npm --prefix client install && npm --prefix client run build",
+    "client": "npm --prefix client run dev"
   },
   "dependencies": {
     "dotenv": "^18.0.10",

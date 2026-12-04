@@ -167,34 +167,50 @@ app.use((req, res, next) => {
     next();
 });
 
-app.use(express.json());
+if (process.env.NODE_ENV === "production") {
+    app.set("trust proxy", 1);   // Render / Railway sit behind a proxy; needed for real client IPs and Secure cookies
+}
 
-const OPEN_PAGES = new Set([
-    "/login.html",
-    "/login.css",
-    "/login.js",
-    "/images/background.jpg"
-]);
+/* CORS: only the websites listed in CORS_ORIGIN (comma separated) may call the API from a browser */
+const ALLOWED_ORIGINS = (process.env.CORS_ORIGIN || "").split(",").map((o) => o.trim().replace(/\/$/, "")).filter(Boolean);
+const CROSS_SITE = ALLOWED_ORIGINS.length > 0;
 
 app.use((req, res, next) => {
-    if (req.path.startsWith("/api/")) {
-        return next();
+    const origin = req.headers.origin;
+
+    if (origin && ALLOWED_ORIGINS.includes(origin)) {
+        res.setHeader("Access-Control-Allow-Origin", origin);
+        res.setHeader("Access-Control-Allow-Credentials", "true");
+        res.setHeader("Access-Control-Allow-Methods", "GET,POST,PUT,PATCH,DELETE,OPTIONS");
+        res.setHeader("Access-Control-Allow-Headers", "Content-Type");
+        res.setHeader("Vary", "Origin");
     }
 
-    const user = currentUser(req);
-
-    if (req.path === "/login.html" && user) {
-        return res.redirect("/");
+    if (req.method === "OPTIONS") {
+        return res.sendStatus(204);
     }
 
-    if (OPEN_PAGES.has(req.path) || user) {
-        return next();
-    }
-
-    return res.redirect("/login.html");
+    next();
 });
 
-app.use(express.static(path.join(__dirname, "public")));
+app.use(express.json());
+
+/* Uploaded car photos are served by the API; the website itself is the React app in /client */
+app.use("/uploads", express.static(path.join(__dirname, "public", "uploads")));
+
+/* ---------- health check (public) ---------- */
+function health(req, res) {
+    const ok = mongoose.connection.readyState === 1;
+
+    res.status(ok ? 200 : 503).json({
+        status: ok ? "ok" : "unavailable",
+        database: ok ? "connected" : "disconnected",
+        uptimeSeconds: Math.round(process.uptime())
+    });
+}
+
+app.get("/api/health", health);
+app.get("/api/v1/health", health);
 
 /* ---------- accounts and login ---------- */
 const SESSION_MS = 8 * 60 * 60 * 1000;
@@ -253,9 +269,10 @@ const requireRole = (...roles) => (req, res, next) => {
     next();
 };
 
+// Same website and API -> Strict. Website on another domain (CORS_ORIGIN set) -> the cookie must be SameSite=None + Secure.
 const cookie = (value, maxAge) =>
-    `sid=${value}; HttpOnly; SameSite=Strict; Path=/; Max-Age=${maxAge}` +
-    (process.env.NODE_ENV === "production" ? "; Secure" : "");
+    `sid=${value}; HttpOnly; Path=/; Max-Age=${maxAge}` +
+    (CROSS_SITE ? "; SameSite=None; Secure" : "; SameSite=Strict" + (process.env.NODE_ENV === "production" ? "; Secure" : ""));
 
 function startSession(res, user) {
     const info = {
@@ -277,7 +294,7 @@ function startSession(res, user) {
     return info;
 }
 
-app.get("/api/auth/me", (req, res) => {
+app.get("/api/v1/auth/me", (req, res) => {
     const s = currentUser(req);
 
     res.json(
@@ -292,7 +309,7 @@ app.get("/api/auth/me", (req, res) => {
     );
 });
 
-app.post("/api/auth/login", route(async (req, res) => {
+app.post("/api/v1/auth/login", route(async (req, res) => {
     const a = attempts.get(req.ip);
 
     if (a && Date.now() - a.first < LOCK_MS && a.count >= MAX_FAILS) {
@@ -329,7 +346,7 @@ app.post("/api/auth/login", route(async (req, res) => {
     res.json(startSession(res, user));
 }));
 
-app.post("/api/auth/logout", (req, res) => {
+app.post("/api/v1/auth/logout", (req, res) => {
     const s = currentUser(req);
 
     if (s) {
@@ -343,7 +360,7 @@ app.post("/api/auth/logout", (req, res) => {
 /* ---------- customer sign-up ---------- */
 const signups = new Map();
 
-app.post("/api/auth/register", route(async (req, res) => {
+app.post("/api/v1/auth/register", route(async (req, res) => {
     const recent = (signups.get(req.ip) || []).filter(
         (t) => Date.now() - t < 3600e3
     );
@@ -392,10 +409,10 @@ app.post("/api/auth/register", route(async (req, res) => {
 }));
 
 /* Every API route below needs a login. */
-app.use("/api", requireRole("admin", "staff", "customer"));   // sets req.user for every route below
+app.use("/api/v1", requireRole("admin", "staff", "customer"));   // sets req.user for every route below
 
 /* ---------- accounts (admin only) ---------- */
-app.get("/api/users", requireRole("admin"), route(async (req, res) => {
+app.get("/api/v1/users", requireRole("admin"), route(async (req, res) => {
     const users = await User.find()
         .select("username role name phone -_id")
         .lean();
@@ -410,7 +427,7 @@ app.get("/api/users", requireRole("admin"), route(async (req, res) => {
     );
 }));
 
-app.post("/api/users", requireRole("admin"), route(async (req, res) => {
+app.post("/api/v1/users", requireRole("admin"), route(async (req, res) => {
     const b = req.body || {};
     const username = text(b.username, "username", 30);
     const password = String(b.password || "");
@@ -441,7 +458,7 @@ app.post("/api/users", requireRole("admin"), route(async (req, res) => {
     res.status(201).json({ username, role: "staff" });
 }));
 
-app.delete("/api/users/:username", requireRole("admin"), route(async (req, res) => {
+app.delete("/api/v1/users/:username", requireRole("admin"), route(async (req, res) => {
     const user = await User.findOne({ username: req.params.username });
 
     if (!user) {
@@ -466,13 +483,61 @@ app.delete("/api/users/:username", requireRole("admin"), route(async (req, res) 
 }));
 
 /* ---------- cars ---------- */
-app.get("/api/cars", route(async (req, res) => {
-    const cars = await Car.find().populate("category", "name").sort({ id: 1 }).lean();
+function pageOf(req, defLimit = 12) {
+    const page = Math.max(1, parseInt(req.query.page, 10) || 1);
+    const limit = Math.min(100, Math.max(1, parseInt(req.query.limit, 10) || defLimit));
 
-    res.json(cars.map(carOut));
+    return { page, limit, skip: (page - 1) * limit };
+}
+
+const pageOut = (items, total, p) => ({ items, total, page: p.page, limit: p.limit, pages: Math.max(1, Math.ceil(total / p.limit)) });
+
+app.get("/api/v1/categories", route(async (req, res) => {
+    const list = await Category.find().sort({ name: 1 }).lean();
+
+    res.json(list.map((c) => c.name));
 }));
 
-app.post("/api/cars", requireRole("admin"), route(async (req, res) => {
+app.get("/api/v1/service-types", route(async (req, res) => {
+    const list = await ServiceType.find().sort({ price: 1 }).lean();
+
+    res.json(list.map((t) => ({ name: t.name, price: t.price })));
+}));
+
+// GET /cars?page=1&limit=12&q=bmw&type=SUV&minPrice=&maxPrice=&sort=price_asc
+app.get("/api/v1/cars", route(async (req, res) => {
+    const p = pageOf(req);
+    const filter = {};
+    const q = String(req.query.q || "").trim().slice(0, 60);
+
+    if (q) filter.name = { $regex: escapeRegex(q), $options: "i" };
+
+    if (req.query.type) {
+        const cat = await Category.findOne({ name: String(req.query.type) }).lean();
+        filter.category = cat ? cat._id : null;
+    }
+
+    const min = Number(req.query.minPrice), max = Number(req.query.maxPrice);
+
+    if (Number.isFinite(min) || Number.isFinite(max)) {
+        filter.price = {};
+        if (Number.isFinite(min) && req.query.minPrice !== "") filter.price.$gte = min;
+        if (Number.isFinite(max) && req.query.maxPrice !== "") filter.price.$lte = max;
+        if (!Object.keys(filter.price).length) delete filter.price;
+    }
+
+    const sorts = { price_asc: { price: 1 }, price_desc: { price: -1 }, name: { name: 1 }, newest: { id: -1 } };
+    const sort = sorts[req.query.sort] || { id: 1 };
+
+    const [cars, total] = await Promise.all([
+        Car.find(filter).populate("category", "name").sort(sort).skip(p.skip).limit(p.limit).lean(),
+        Car.countDocuments(filter)
+    ]);
+
+    res.json(pageOut(cars.map(carOut), total, p));
+}));
+
+app.post("/api/v1/cars", requireRole("admin"), route(async (req, res) => {
     const b = req.body || {};
     const image = b.image ? String(b.image) : "";
 
@@ -501,7 +566,7 @@ app.post("/api/cars", requireRole("admin"), route(async (req, res) => {
     res.status(201).json(carOut(Object.assign(car.toObject(), { category })));
 }));
 
-app.delete("/api/cars/:id", requireRole("admin"), route(async (req, res) => {
+app.delete("/api/v1/cars/:id", requireRole("admin"), route(async (req, res) => {
     const car = await getCar(req.params.id);
 
     await Car.deleteOne({ id: car.id });
@@ -522,11 +587,36 @@ app.delete("/api/cars/:id", requireRole("admin"), route(async (req, res) => {
 }));
 
 /* ---------- clients (staff and admin) ---------- */
-app.get("/api/clients", requireRole("admin", "staff"), route(async (req, res) => {
-    const [clients, bookings, appointments] = await Promise.all([
-        Client.find().lean(),
-        Booking.find().populate("user", "username").lean(),
-        ServiceAppointment.find().populate("user", "username").lean()
+// GET /clients?page=1&limit=10&q=text&kind=Rental
+app.get("/api/v1/clients", requireRole("admin", "staff"), route(async (req, res) => {
+    const p = pageOf(req, 10);
+    const filter = {};
+    const q = String(req.query.q || "").trim().slice(0, 60);
+
+    if (q) {
+        const rx = { $regex: escapeRegex(q), $options: "i" };
+        filter.$or = [{ name: rx }, { phone: rx }];
+    }
+
+    const kinds = { Rental: "rental", "Test drive": "test_drive", Purchase: "purchase" };
+    const kind = String(req.query.kind || "");
+
+    if (kind === "Service") {
+        filter._id = { $in: await ServiceAppointment.distinct("client") };
+    } else if (kinds[kind]) {
+        filter._id = { $in: await Booking.distinct("client", { kind: kinds[kind] }) };
+    }
+
+    const [clients, total] = await Promise.all([
+        Client.find(filter).sort({ name: 1 }).skip(p.skip).limit(p.limit).lean(),
+        Client.countDocuments(filter)
+    ]);
+
+    const ids = clients.map((c) => c._id);
+
+    const [bookings, appointments] = await Promise.all([
+        Booking.find({ client: { $in: ids } }).populate("user", "username").lean(),
+        ServiceAppointment.find({ client: { $in: ids } }).populate("user", "username").lean()
     ]);
 
     const byClient = new Map();
@@ -540,15 +630,56 @@ app.get("/api/clients", requireRole("admin", "staff"), route(async (req, res) =>
     bookings.forEach((x) => add(x, false));
     appointments.forEach((x) => add(x, true));
 
-    res.json(clients.map((c) => ({
+    res.json(pageOut(clients.map((c) => ({
         phone: c.phone,
         name: c.name,
-        records: (byClient.get(String(c._id)) || []).sort((a, b) => new Date(a.createdAt) - new Date(b.createdAt))
-    })));
+        records: (byClient.get(String(c._id)) || []).sort((a, b) => new Date(b.createdAt) - new Date(a.createdAt))
+    })), total, p));
+}));
+
+/* ---------- dashboard numbers (staff and admin) ---------- */
+app.get("/api/v1/stats", requireRole("admin", "staff"), route(async (req, res) => {
+    const live = { status: { $ne: "cancelled" } };
+
+    const [cars, clients, users, bookings, appointments, byKind, bookingMonths, serviceMonths, topCars, byCategory] = await Promise.all([
+        Car.countDocuments(), Client.countDocuments(), User.countDocuments(),
+        Booking.countDocuments(live), ServiceAppointment.countDocuments(live),
+        Booking.aggregate([{ $match: live }, { $group: { _id: "$kind", count: { $sum: 1 }, revenue: { $sum: "$amount" } } }]),
+        Booking.aggregate([{ $match: live }, { $group: { _id: { $substrCP: ["$date", 0, 7] }, revenue: { $sum: "$amount" }, count: { $sum: 1 } } }]),
+        ServiceAppointment.aggregate([{ $match: live }, { $group: { _id: { $substrCP: ["$date", 0, 7] }, revenue: { $sum: "$price" }, count: { $sum: 1 } } }]),
+        Booking.aggregate([{ $match: live }, { $group: { _id: "$carName", count: { $sum: 1 } } }, { $sort: { count: -1 } }, { $limit: 5 }]),
+        Car.aggregate([{ $group: { _id: "$category", count: { $sum: 1 } } }, { $lookup: { from: "categories", localField: "_id", foreignField: "_id", as: "c" } }])
+    ]);
+
+    const months = new Map();
+
+    for (const m of bookingMonths.concat(serviceMonths)) {
+        const cur = months.get(m._id) || { month: m._id, revenue: 0, count: 0 };
+        cur.revenue += m.revenue;
+        cur.count += m.count;
+        months.set(m._id, cur);
+    }
+
+    const serviceRevenue = serviceMonths.reduce((t, m) => t + m.revenue, 0);
+    const kindRows = byKind.map((k) => ({ kind: KIND_LABEL[k._id], count: k.count, revenue: k.revenue }));
+
+    if (appointments) kindRows.push({ kind: "Service", count: appointments, revenue: serviceRevenue });
+
+    res.json({
+        totals: {
+            cars, clients, users,
+            bookings: bookings + appointments,
+            revenue: kindRows.reduce((t, k) => t + k.revenue, 0)
+        },
+        byKind: kindRows,
+        monthly: [...months.values()].filter((m) => /^\d{4}-\d{2}$/.test(m.month)).sort((a, b) => a.month.localeCompare(b.month)).slice(-12),
+        topCars: topCars.map((c) => ({ car: c._id, count: c.count })),
+        carsByCategory: byCategory.map((c) => ({ category: c.c[0] ? c.c[0].name : "Other", count: c.count }))
+    });
 }));
 
 /* ---------- a customer's own bookings ---------- */
-app.get("/api/my", requireRole("customer"), route(async (req, res) => {
+app.get("/api/v1/my", requireRole("customer"), route(async (req, res) => {
     const [bookings, appointments] = await Promise.all([
         Booking.find({ user: req.user.id }).lean(),
         ServiceAppointment.find({ user: req.user.id }).lean()
@@ -562,7 +693,7 @@ app.get("/api/my", requireRole("customer"), route(async (req, res) => {
 }));
 
 /* ---------- bookings ---------- */
-app.post("/api/rentals", route(async (req, res) => {
+app.post("/api/v1/rentals", route(async (req, res) => {
     const b = req.body || {};
     const car = await getCar(b.carId);
 
@@ -588,7 +719,7 @@ app.post("/api/rentals", route(async (req, res) => {
     }));
 }));
 
-app.post("/api/test-drives", route(async (req, res) => {
+app.post("/api/v1/test-drives", route(async (req, res) => {
     const b = req.body || {};
     const car = await getCar(b.carId);
 
@@ -601,7 +732,7 @@ app.post("/api/test-drives", route(async (req, res) => {
     }));
 }));
 
-app.post("/api/purchases", route(async (req, res) => {
+app.post("/api/v1/purchases", route(async (req, res) => {
     const b = req.body || {};
     const car = await getCar(b.carId);
     const pay = text(b.payment, "payment", 40);
@@ -612,7 +743,7 @@ app.post("/api/purchases", route(async (req, res) => {
     }, pay));
 }));
 
-app.post("/api/services", route(async (req, res) => {
+app.post("/api/v1/services", route(async (req, res) => {
     const b = req.body || {};
     const type = text(b.type, "type", 40);
     const serviceType = await ServiceType.findOne({ name: type }).lean();
@@ -635,13 +766,13 @@ app.post("/api/services", route(async (req, res) => {
 }));
 
 /* ---------- notifications and favourites (the logged-in user's own) ---------- */
-app.get("/api/notifications", route(async (req, res) => {
+app.get("/api/v1/notifications", route(async (req, res) => {
     const list = await Notification.find({ user: req.user.id }).sort({ createdAt: -1 }).limit(50).lean();
 
     res.json(list.map((n) => ({ id: n._id, title: n.title, message: n.message, read: n.read, createdAt: n.createdAt })));
 }));
 
-app.post("/api/notifications/:id/read", route(async (req, res) => {
+app.post("/api/v1/notifications/:id/read", route(async (req, res) => {
     if (!mongoose.isValidObjectId(req.params.id)) throw bad("invalid id");
 
     const r = await Notification.updateOne({ _id: req.params.id, user: req.user.id }, { read: true });
@@ -651,13 +782,13 @@ app.post("/api/notifications/:id/read", route(async (req, res) => {
     res.json({ read: true });
 }));
 
-app.get("/api/favorites", route(async (req, res) => {
+app.get("/api/v1/favorites", route(async (req, res) => {
     const list = await Favorite.find({ user: req.user.id }).populate("car", "id").lean();
 
     res.json(list.filter((f) => f.car).map((f) => f.car.id));
 }));
 
-app.put("/api/favorites/:carId", route(async (req, res) => {
+app.put("/api/v1/favorites/:carId", route(async (req, res) => {
     const car = await getCar(req.params.carId);
 
     await Favorite.updateOne({ user: req.user.id, car: car._id }, { $setOnInsert: { user: req.user.id, car: car._id } }, { upsert: true });
@@ -665,7 +796,7 @@ app.put("/api/favorites/:carId", route(async (req, res) => {
     res.json({ favorite: car.id });
 }));
 
-app.delete("/api/favorites/:carId", route(async (req, res) => {
+app.delete("/api/v1/favorites/:carId", route(async (req, res) => {
     const car = await getCar(req.params.carId);
 
     await Favorite.deleteOne({ user: req.user.id, car: car._id });
@@ -702,7 +833,7 @@ function imageType(b) {
 }
 
 app.post(
-    "/api/uploads",
+    "/api/v1/uploads",
     requireRole("admin"),
     express.raw({
         type: ["image/jpeg", "image/png", "image/webp"],
@@ -728,6 +859,14 @@ app.post(
         res.status(201).json({ path: "uploads/" + name });
     })
 );
+
+/* ---------- the website (built React app), only when `npm run build` was run in /client ---------- */
+const DIST = path.join(__dirname, "client", "dist");
+
+if (fs.existsSync(path.join(DIST, "index.html"))) {
+    app.use(express.static(DIST));
+    app.get(/^\/(?!api\/|uploads\/).*/, (req, res) => res.sendFile(path.join(DIST, "index.html")));
+}
 
 /* ---------- errors ---------- */
 app.use("/api", (req, res) => {
