@@ -1,0 +1,16 @@
+{
+  "name": "kestrel-motors",
+  "version": "1.0.0",
+  "description": "Car dealership website with an Express API",
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js",
+    "migrate": "node migrate.js",
+    "seed": "node seed.js"
+  },
+  "dependencies": {
+    "dotenv": "^18.0.10",
+    "express": "^4.22.3",
+    "mongoose": "^9.13.2"
+  }
+}

@@ -1,0 +1,760 @@
+require("dotenv").config();
+
+const mongoose = require("mongoose");
+const connectDB = require("./config/db");
+const { User, Category, Car, Client, Booking, Payment, ServiceType, ServiceAppointment, Notification, Favorite } = require("./models");
+
+const express = require("express");
+const fs = require("fs");
+const path = require("path");
+const crypto = require("crypto");
+
+const app = express();
+const PORT = process.env.PORT || 3000;
+
+
+/* ---------- validation helpers ---------- */
+class HttpError extends Error {
+    constructor(status, msg) {
+        super(msg);
+        this.status = status;
+    }
+}
+
+const bad = (msg) => new HttpError(400, msg);
+
+function text(v, field, max = 80) {
+    const s = String(v == null ? "" : v).trim();
+    if (!s || s.length > max) {
+        throw bad(`${field} is required (max ${max} characters)`);
+    }
+    return s;
+}
+
+function phone(v) {
+    const s = text(v, "phone", 20);
+    if (s.length < 5 || !/^[0-9+\-\s()]+$/.test(s)) {
+        throw bad("phone is not valid");
+    }
+    return s;
+}
+
+function date(v, field) {
+    const s = String(v || "");
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(s) || isNaN(new Date(s))) {
+        throw bad(`${field} must look like 2026-12-31`);
+    }
+    return s;
+}
+
+function amount(v, field) {
+    const n = Number(v);
+    if (!Number.isFinite(n) || n <= 0 || n > 1e9) {
+        throw bad(`${field} must be a positive number`);
+    }
+    return Math.round(n);
+}
+
+function escapeRegex(value) {
+    return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+const KIND_LABEL = { rental: "Rental", test_drive: "Test drive", purchase: "Purchase", service: "Service" };
+
+// Cars: the website expects { id, name, type, price, rent, image }
+const carOut = (c) => ({ id: c.id, name: c.name, type: c.category ? c.category.name : "", price: c.price, rent: c.rent, image: c.image });
+
+async function getCar(id) {
+    const car = await Car.findOne({ id: Number(id) }).populate("category", "name").lean();
+
+    if (!car) {
+        throw new HttpError(404, "Car not found");
+    }
+
+    return car;
+}
+
+// Bookings and service appointments are shown to the website as one list of "records"
+function recordOut(x, isService) {
+    let kind, car, detail;
+
+    if (isService) {
+        kind = "service"; car = x.vehicle; detail = x.serviceName;
+    } else {
+        kind = x.kind; car = x.carName;
+        detail = x.kind === "rental" ? `${x.startDate} to ${x.endDate}` : x.kind === "test_drive" ? x.time : x.paymentMethod;
+    }
+
+    return {
+        kind: KIND_LABEL[kind],
+        car,
+        detail: detail || "",
+        date: x.date,
+        amount: isService ? x.price : x.amount,
+        username: x.user && x.user.username ? x.user.username : undefined,
+        createdAt: x.createdAt
+    };
+}
+
+function who(req, b) {
+    const u = req.user;
+
+    // Customers are always saved under their own account.
+    // Staff and admin can enter the client's details.
+    if (u.role === "customer") {
+        return { name: u.name, phone: u.phone, userId: u.id };
+    }
+
+    return { name: text(b.name, "name"), phone: phone(b.phone), userId: null };
+}
+
+async function findClient(w) {
+    const set = w.userId ? { user: w.userId } : {};
+
+    return Client.findOneAndUpdate(
+        { phone: w.phone },
+        Object.assign({ $setOnInsert: { name: w.name } }, Object.keys(set).length ? { $set: set } : {}),
+        { upsert: true, new: true }
+    );
+}
+
+async function notify(userId, title, message) {
+    if (userId) {
+        await Notification.create({ user: userId, title, message });
+    }
+}
+
+// Saves one booking (+ its payment if money is involved) and answers in the same shape as before.
+async function saveBooking(w, data, paymentMethod) {
+    const client = await findClient(w);
+    const booking = await Booking.create(Object.assign({ client: client._id, user: w.userId }, data));
+
+    if (data.kind !== "test_drive") {
+        await Payment.create({ booking: booking._id, amount: data.amount, method: paymentMethod || "pay on pickup" });
+    }
+
+    await notify(w.userId, KIND_LABEL[data.kind] + " booked", `${data.carName} - ${data.date}`);
+
+    return { record: recordOut(booking, false), client: { name: client.name, phone: client.phone } };
+}
+
+/* ---------- async route wrapper ---------- */
+const route = (fn) => (req, res) => {
+    Promise.resolve()
+        .then(() => fn(req, res))
+        .catch((e) => {
+            if (e instanceof HttpError) {
+                return res.status(e.status).json({ error: e.message });
+            }
+
+            if (e && e.code === 11000) {
+                return res.status(409).json({ error: "That username or record already exists" });
+            }
+
+            console.error(e);
+            return res.status(500).json({ error: "Server error" });
+        });
+};
+
+/* ---------- middleware ---------- */
+app.use((req, res, next) => {
+    res.setHeader("X-Content-Type-Options", "nosniff");
+
+    if (req.path.startsWith("/api")) {
+        res.setHeader("Cache-Control", "no-store");
+    }
+
+    next();
+});
+
+app.use(express.json());
+
+const OPEN_PAGES = new Set([
+    "/login.html",
+    "/login.css",
+    "/login.js",
+    "/images/background.jpg"
+]);
+
+app.use((req, res, next) => {
+    if (req.path.startsWith("/api/")) {
+        return next();
+    }
+
+    const user = currentUser(req);
+
+    if (req.path === "/login.html" && user) {
+        return res.redirect("/");
+    }
+
+    if (OPEN_PAGES.has(req.path) || user) {
+        return next();
+    }
+
+    return res.redirect("/login.html");
+});
+
+app.use(express.static(path.join(__dirname, "public")));
+
+/* ---------- accounts and login ---------- */
+const SESSION_MS = 8 * 60 * 60 * 1000;
+const LOCK_MS = 15 * 60 * 1000;
+const MAX_FAILS = 5;
+
+const sessions = new Map();
+const attempts = new Map();
+
+function hashPassword(password, salt) {
+    salt = salt || crypto.randomBytes(16).toString("hex");
+
+    return {
+        salt,
+        hash: crypto.scryptSync(password, salt, 64).toString("hex")
+    };
+}
+
+function checkPassword(password, rec) {
+    const a = Buffer.from(hashPassword(password, rec.salt).hash);
+    const b = Buffer.from(rec.hash);
+
+    return a.length === b.length && crypto.timingSafeEqual(a, b);
+}
+
+const DUMMY = hashPassword(crypto.randomBytes(8).toString("hex"));
+
+function currentUser(req) {
+    const m = (req.headers.cookie || "").match(/(?:^|;\s*)sid=([a-f0-9]{64})/);
+    const s = m && sessions.get(m[1]);
+
+    if (!s) {
+        return null;
+    }
+
+    if (s.expires < Date.now()) {
+        sessions.delete(m[1]);
+        return null;
+    }
+
+    return Object.assign({ token: m[1] }, s);
+}
+
+const requireRole = (...roles) => (req, res, next) => {
+    const s = currentUser(req);
+
+    if (!s) {
+        return res.status(401).json({ error: "Login required" });
+    }
+
+    if (!roles.includes(s.role)) {
+        return res.status(403).json({ error: "You do not have permission to do this" });
+    }
+
+    req.user = s;
+    next();
+};
+
+const cookie = (value, maxAge) =>
+    `sid=${value}; HttpOnly; SameSite=Strict; Path=/; Max-Age=${maxAge}` +
+    (process.env.NODE_ENV === "production" ? "; Secure" : "");
+
+function startSession(res, user) {
+    const info = {
+        username: user.username,
+        role: user.role,
+        name: user.name || user.username,
+        phone: user.phone || ""
+    };
+
+    const token = crypto.randomBytes(32).toString("hex");
+
+    sessions.set(
+        token,
+        Object.assign({ expires: Date.now() + SESSION_MS, id: user._id }, info)
+    );
+
+    res.setHeader("Set-Cookie", cookie(token, SESSION_MS / 1000));
+
+    return info;
+}
+
+app.get("/api/auth/me", (req, res) => {
+    const s = currentUser(req);
+
+    res.json(
+        s
+            ? {
+                role: s.role,
+                username: s.username,
+                name: s.name,
+                phone: s.phone
+            }
+            : { role: null }
+    );
+});
+
+app.post("/api/auth/login", route(async (req, res) => {
+    const a = attempts.get(req.ip);
+
+    if (a && Date.now() - a.first < LOCK_MS && a.count >= MAX_FAILS) {
+        throw new HttpError(429, "Too many failed attempts. Try again in 15 minutes.");
+    }
+
+    const b = req.body || {};
+    let user = null;
+
+    if (typeof b.username === "string") {
+        const username = b.username.trim();
+
+        user = await User.findOne({
+            username: { $regex: `^${escapeRegex(username)}$`, $options: "i" }
+        }).lean();
+    }
+
+    const okPass =
+        typeof b.password === "string" &&
+        b.password.length <= 200 &&
+        checkPassword(b.password, user || DUMMY);
+
+    if (!user || !okPass) {
+        if (!a || Date.now() - a.first >= LOCK_MS) {
+            attempts.set(req.ip, { count: 1, first: Date.now() });
+        } else {
+            a.count++;
+        }
+
+        throw new HttpError(401, "Wrong username or password");
+    }
+
+    attempts.delete(req.ip);
+    res.json(startSession(res, user));
+}));
+
+app.post("/api/auth/logout", (req, res) => {
+    const s = currentUser(req);
+
+    if (s) {
+        sessions.delete(s.token);
+    }
+
+    res.setHeader("Set-Cookie", cookie("", 0));
+    res.json({ role: null });
+});
+
+/* ---------- customer sign-up ---------- */
+const signups = new Map();
+
+app.post("/api/auth/register", route(async (req, res) => {
+    const recent = (signups.get(req.ip) || []).filter(
+        (t) => Date.now() - t < 3600e3
+    );
+
+    if (recent.length >= 10) {
+        throw new HttpError(429, "Too many sign-ups from this address. Try again later.");
+    }
+
+    const b = req.body || {};
+    const name = text(b.name, "name", 60);
+    const ph = phone(b.phone);
+    const username = text(b.username, "username", 30);
+    const password = String(b.password || "");
+
+    if (name.length < 2) {
+        throw bad("name is too short");
+    }
+
+    if (!/^[A-Za-z0-9_.-]{3,30}$/.test(username)) {
+        throw bad("username must be 3 to 30 letters, numbers, dots, dashes or underscores");
+    }
+
+    if (password.length < 8 || password.length > 200) {
+        throw bad("password must be 8 to 200 characters");
+    }
+
+    const existingUser = await User.findOne({
+        username: { $regex: `^${escapeRegex(username)}$`, $options: "i" }
+    }).lean();
+
+    if (existingUser) {
+        throw new HttpError(409, "That username is already taken");
+    }
+
+    recent.push(Date.now());
+    signups.set(req.ip, recent);
+
+    const user = Object.assign(
+        { username, role: "customer", name, phone: ph },
+        hashPassword(password)
+    );
+
+    const created = await User.create(user);
+
+    res.status(201).json(startSession(res, created));
+}));
+
+/* Every API route below needs a login. */
+app.use("/api", requireRole("admin", "staff", "customer"));   // sets req.user for every route below
+
+/* ---------- accounts (admin only) ---------- */
+app.get("/api/users", requireRole("admin"), route(async (req, res) => {
+    const users = await User.find()
+        .select("username role name phone -_id")
+        .lean();
+
+    res.json(
+        users.map((u) => ({
+            username: u.username,
+            role: u.role,
+            name: u.name || "",
+            phone: u.phone || ""
+        }))
+    );
+}));
+
+app.post("/api/users", requireRole("admin"), route(async (req, res) => {
+    const b = req.body || {};
+    const username = text(b.username, "username", 30);
+    const password = String(b.password || "");
+
+    if (!/^[A-Za-z0-9_.-]{3,30}$/.test(username)) {
+        throw bad("username must be 3 to 30 letters, numbers, dots, dashes or underscores");
+    }
+
+    if (password.length < 8 || password.length > 200) {
+        throw bad("password must be 8 to 200 characters");
+    }
+
+    const existingUser = await User.findOne({
+        username: { $regex: `^${escapeRegex(username)}$`, $options: "i" }
+    }).lean();
+
+    if (existingUser) {
+        throw new HttpError(409, "That username is already taken");
+    }
+
+    await User.create(
+        Object.assign(
+            { username, role: "staff" },
+            hashPassword(password)
+        )
+    );
+
+    res.status(201).json({ username, role: "staff" });
+}));
+
+app.delete("/api/users/:username", requireRole("admin"), route(async (req, res) => {
+    const user = await User.findOne({ username: req.params.username });
+
+    if (!user) {
+        throw new HttpError(404, "User not found");
+    }
+
+    if (user.role === "admin") {
+        throw bad("The admin account cannot be removed");
+    }
+
+    await User.deleteOne({ _id: user._id });
+    await Notification.deleteMany({ user: user._id });
+    await Favorite.deleteMany({ user: user._id });
+
+    for (const [token, s] of sessions) {
+        if (s.username === user.username) {
+            sessions.delete(token);
+        }
+    }
+
+    res.json({ deleted: user.username });
+}));
+
+/* ---------- cars ---------- */
+app.get("/api/cars", route(async (req, res) => {
+    const cars = await Car.find().populate("category", "name").sort({ id: 1 }).lean();
+
+    res.json(cars.map(carOut));
+}));
+
+app.post("/api/cars", requireRole("admin"), route(async (req, res) => {
+    const b = req.body || {};
+    const image = b.image ? String(b.image) : "";
+
+    if (image && !/^(images|uploads)\/[\w.\-]+$/.test(image)) {
+        throw bad("image must be an uploaded file");
+    }
+
+    const typeName = text(b.type, "type", 30);
+    const category = await Category.findOneAndUpdate(
+        { name: typeName },
+        { $setOnInsert: { name: typeName } },
+        { upsert: true, new: true }
+    );
+
+    const lastCar = await Car.findOne().sort({ id: -1 }).select("id").lean();
+
+    const car = await Car.create({
+        id: lastCar ? lastCar.id + 1 : 1,
+        name: text(b.name, "name"),
+        category: category._id,
+        price: amount(b.price, "price"),
+        rent: amount(b.rent, "rent"),
+        image
+    });
+
+    res.status(201).json(carOut(Object.assign(car.toObject(), { category })));
+}));
+
+app.delete("/api/cars/:id", requireRole("admin"), route(async (req, res) => {
+    const car = await getCar(req.params.id);
+
+    await Car.deleteOne({ id: car.id });
+    await Favorite.deleteMany({ car: car._id });   // old bookings keep the car's name, so history is not lost
+
+    if (car.image && car.image.startsWith("uploads/")) {
+        const anotherCarUsesImage = await Car.exists({ image: car.image });
+
+        if (!anotherCarUsesImage) {
+            fs.unlink(
+                path.join(__dirname, "public", car.image),
+                () => {}
+            );
+        }
+    }
+
+    res.json({ deleted: car.id });
+}));
+
+/* ---------- clients (staff and admin) ---------- */
+app.get("/api/clients", requireRole("admin", "staff"), route(async (req, res) => {
+    const [clients, bookings, appointments] = await Promise.all([
+        Client.find().lean(),
+        Booking.find().populate("user", "username").lean(),
+        ServiceAppointment.find().populate("user", "username").lean()
+    ]);
+
+    const byClient = new Map();
+
+    const add = (x, isService) => {
+        const k = String(x.client);
+        if (!byClient.has(k)) byClient.set(k, []);
+        byClient.get(k).push(recordOut(x, isService));
+    };
+
+    bookings.forEach((x) => add(x, false));
+    appointments.forEach((x) => add(x, true));
+
+    res.json(clients.map((c) => ({
+        phone: c.phone,
+        name: c.name,
+        records: (byClient.get(String(c._id)) || []).sort((a, b) => new Date(a.createdAt) - new Date(b.createdAt))
+    })));
+}));
+
+/* ---------- a customer's own bookings ---------- */
+app.get("/api/my", requireRole("customer"), route(async (req, res) => {
+    const [bookings, appointments] = await Promise.all([
+        Booking.find({ user: req.user.id }).lean(),
+        ServiceAppointment.find({ user: req.user.id }).lean()
+    ]);
+
+    const mine = bookings.map((x) => recordOut(x, false)).concat(appointments.map((x) => recordOut(x, true)));
+
+    mine.sort((a, b) => new Date(b.createdAt) - new Date(a.createdAt));
+
+    res.json(mine);
+}));
+
+/* ---------- bookings ---------- */
+app.post("/api/rentals", route(async (req, res) => {
+    const b = req.body || {};
+    const car = await getCar(b.carId);
+
+    const start = date(b.start, "start");
+    const end = date(b.end, "end");
+    const days = Math.round(
+        (new Date(end) - new Date(start)) / 864e5
+    );
+
+    if (days < 1 || days > 90) {
+        throw bad("A rental must be between 1 and 90 days");
+    }
+
+    let total = days * car.rent;
+
+    if (days >= 7) {
+        total = Math.round(total * 0.9);
+    }
+
+    res.status(201).json(await saveBooking(who(req, b), {
+        kind: "rental", car: car._id, carName: car.name,
+        date: start, startDate: start, endDate: end, days, amount: total
+    }));
+}));
+
+app.post("/api/test-drives", route(async (req, res) => {
+    const b = req.body || {};
+    const car = await getCar(b.carId);
+
+    const when = date(b.date, "date");
+    const time = text(b.time, "time", 5);
+
+    res.status(201).json(await saveBooking(who(req, b), {
+        kind: "test_drive", car: car._id, carName: car.name,
+        date: when, time, amount: 0
+    }));
+}));
+
+app.post("/api/purchases", route(async (req, res) => {
+    const b = req.body || {};
+    const car = await getCar(b.carId);
+    const pay = text(b.payment, "payment", 40);
+
+    res.status(201).json(await saveBooking(who(req, b), {
+        kind: "purchase", car: car._id, carName: car.name,
+        date: new Date().toISOString().slice(0, 10), paymentMethod: pay, amount: car.price
+    }, pay));
+}));
+
+app.post("/api/services", route(async (req, res) => {
+    const b = req.body || {};
+    const type = text(b.type, "type", 40);
+    const serviceType = await ServiceType.findOne({ name: type }).lean();
+
+    if (!serviceType) {
+        throw bad("Unknown service type");
+    }
+
+    const w = who(req, b);
+    const client = await findClient(w);
+
+    const appointment = await ServiceAppointment.create({
+        client: client._id, user: w.userId, serviceType: serviceType._id, serviceName: serviceType.name,
+        vehicle: text(b.car, "car"), date: date(b.date, "date"), price: serviceType.price
+    });
+
+    await notify(w.userId, "Service booked", `${serviceType.name} - ${appointment.date}`);
+
+    res.status(201).json({ record: recordOut(appointment, true), client: { name: client.name, phone: client.phone } });
+}));
+
+/* ---------- notifications and favourites (the logged-in user's own) ---------- */
+app.get("/api/notifications", route(async (req, res) => {
+    const list = await Notification.find({ user: req.user.id }).sort({ createdAt: -1 }).limit(50).lean();
+
+    res.json(list.map((n) => ({ id: n._id, title: n.title, message: n.message, read: n.read, createdAt: n.createdAt })));
+}));
+
+app.post("/api/notifications/:id/read", route(async (req, res) => {
+    if (!mongoose.isValidObjectId(req.params.id)) throw bad("invalid id");
+
+    const r = await Notification.updateOne({ _id: req.params.id, user: req.user.id }, { read: true });
+
+    if (!r.matchedCount) throw new HttpError(404, "Notification not found");
+
+    res.json({ read: true });
+}));
+
+app.get("/api/favorites", route(async (req, res) => {
+    const list = await Favorite.find({ user: req.user.id }).populate("car", "id").lean();
+
+    res.json(list.filter((f) => f.car).map((f) => f.car.id));
+}));
+
+app.put("/api/favorites/:carId", route(async (req, res) => {
+    const car = await getCar(req.params.carId);
+
+    await Favorite.updateOne({ user: req.user.id, car: car._id }, { $setOnInsert: { user: req.user.id, car: car._id } }, { upsert: true });
+
+    res.json({ favorite: car.id });
+}));
+
+app.delete("/api/favorites/:carId", route(async (req, res) => {
+    const car = await getCar(req.params.carId);
+
+    await Favorite.deleteOne({ user: req.user.id, car: car._id });
+
+    res.json({ removed: car.id });
+}));
+
+/* ---------- car photo upload (admin only) ---------- */
+const UPLOAD_DIR = path.join(__dirname, "public", "uploads");
+
+function imageType(b) {
+    if (b.length > 12) {
+        if (b[0] === 0xff && b[1] === 0xd8 && b[2] === 0xff) {
+            return "jpg";
+        }
+
+        if (
+            b.subarray(0, 8).equals(
+                Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a])
+            )
+        ) {
+            return "png";
+        }
+
+        if (
+            b.subarray(0, 4).toString() === "RIFF" &&
+            b.subarray(8, 12).toString() === "WEBP"
+        ) {
+            return "webp";
+        }
+    }
+
+    return null;
+}
+
+app.post(
+    "/api/uploads",
+    requireRole("admin"),
+    express.raw({
+        type: ["image/jpeg", "image/png", "image/webp"],
+        limit: "5mb"
+    }),
+    route((req, res) => {
+        if (!Buffer.isBuffer(req.body) || !req.body.length) {
+            throw bad("Choose a JPG, PNG or WebP image (max 5 MB)");
+        }
+
+        const ext = imageType(req.body);
+
+        if (!ext) {
+            throw bad("That file is not a valid JPG, PNG or WebP image");
+        }
+
+        fs.mkdirSync(UPLOAD_DIR, { recursive: true });
+
+        const name = crypto.randomBytes(8).toString("hex") + "." + ext;
+
+        fs.writeFileSync(path.join(UPLOAD_DIR, name), req.body);
+
+        res.status(201).json({ path: "uploads/" + name });
+    })
+);
+
+/* ---------- errors ---------- */
+app.use("/api", (req, res) => {
+    res.status(404).json({ error: "Not found" });
+});
+
+app.use((err, req, res, next) => {
+    console.error(err);
+
+    res.status(err.status || 500).json({
+        error:
+            err.type === "entity.too.large"
+                ? "Image is too large (max 5 MB)"
+                : "Invalid request"
+    });
+});
+
+/* ---------- start server after MongoDB connects ---------- */
+fs.mkdirSync(UPLOAD_DIR, { recursive: true });
+
+connectDB()
+    .then(() => {
+        app.listen(PORT, () => {
+            console.log(`Kestrel Motors running at http://localhost:${PORT}`);
+        });
+    })
+    .catch((error) => {
+        console.error("Server startup failed:", error.message);
+        process.exit(1);
+    });
