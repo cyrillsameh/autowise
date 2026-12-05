@@ -100,6 +100,10 @@ small.hint { font-size: .85rem; }
 .car { background: var(--surface); border: 1px solid var(--line); border-radius: 14px; overflow: hidden; display: flex; flex-direction: column; }
 .car .pic { aspect-ratio: 16 / 10; background: var(--line); display: grid; place-items: center; }
 .car .pic img { width: 100%; height: 100%; object-fit: cover; display: block; }
+.car .pic { position: relative; }
+.soldtag { position: absolute; top: .7rem; left: .7rem; background: var(--danger); color: #fff; font-weight: 700; padding: .15rem .7rem; border-radius: 99px; font-size: .85rem; z-index: 1; }
+.notice { background: color-mix(in srgb, var(--accent) 22%, var(--surface)); border: 1px solid var(--accent); border-radius: 10px; padding: .6rem .8rem; margin: 0 0 1rem; }
+.notice.small { font-size: .9rem; margin: 0 0 .9rem; }
 .nophoto { color: var(--muted); }
 .car .body { padding: 1rem; display: flex; flex-direction: column; gap: .2rem; }
 .car h3 { font-size: 1.05rem; }

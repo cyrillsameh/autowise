@@ -62,7 +62,7 @@ function escapeRegex(value) {
 const KIND_LABEL = { rental: "Rental", test_drive: "Test drive", purchase: "Purchase", service: "Service" };
 
 // Cars: the website expects { id, name, type, price, rent, image }
-const carOut = (c) => ({ id: c.id, name: c.name, type: c.category ? c.category.name : "", price: c.price, rent: c.rent, image: c.image });
+const carOut = (c, sold = false) => ({ id: c.id, name: c.name, type: c.category ? c.category.name : "", price: c.price, rent: c.rent, image: c.image, sold });
 
 async function getCar(id) {
     const car = await Car.findOne({ id: Number(id) }).populate("category", "name").lean();
@@ -529,12 +529,15 @@ app.get("/api/v1/cars", route(async (req, res) => {
     const sorts = { price_asc: { price: 1 }, price_desc: { price: -1 }, name: { name: 1 }, newest: { id: -1 } };
     const sort = sorts[req.query.sort] || { id: 1 };
 
-    const [cars, total] = await Promise.all([
+    const [cars, total, soldIds] = await Promise.all([
         Car.find(filter).populate("category", "name").sort(sort).skip(p.skip).limit(p.limit).lean(),
-        Car.countDocuments(filter)
+        Car.countDocuments(filter),
+        Booking.distinct("car", { kind: "purchase", ...active })
     ]);
 
-    res.json(pageOut(cars.map(carOut), total, p));
+    const sold = new Set(soldIds.map(String));
+
+    res.json(pageOut(cars.map((c) => carOut(c, sold.has(String(c._id)))), total, p));
 }));
 
 app.post("/api/v1/cars", requireRole("admin"), route(async (req, res) => {
@@ -692,6 +695,93 @@ app.get("/api/v1/my", requireRole("customer"), route(async (req, res) => {
     res.json(mine);
 }));
 
+/* ---------- availability: one car can only be in one place at a time ---------- */
+const active = { status: { $ne: "cancelled" } };            // cancelled bookings free the car again
+const todayStr = () => new Date().toISOString().slice(0, 10);
+const minutes = (t) => Number(t.slice(0, 2)) * 60 + Number(t.slice(3, 5));
+const DRIVE_MINUTES = 30;                                   // a test drive takes the car for 30 minutes
+
+// Two requests for the same car are handled one after the other, so both cannot pass the check at the same moment.
+const carLocks = new Map();
+
+async function withCarLock(key, fn) {
+    const previous = carLocks.get(key) || Promise.resolve();
+    let release;
+    const mine = new Promise((r) => { release = r; });
+    const chain = previous.then(() => mine);
+
+    carLocks.set(key, chain);
+    await previous;
+
+    try {
+        return await fn();
+    } finally {
+        release();
+        if (carLocks.get(key) === chain) carLocks.delete(key);
+    }
+}
+
+const taken = (msg) => new HttpError(409, msg);
+
+async function assertNotSold(car) {
+    if (await Booking.exists({ car: car._id, kind: "purchase", ...active })) {
+        throw taken("This car has already been sold");
+    }
+}
+
+// a rental covers the days start .. end-1 (the return day is free for the next customer)
+async function assertRentalFree(car, start, end) {
+    await assertNotSold(car);
+
+    const r = await Booking.findOne({ car: car._id, kind: "rental", ...active, startDate: { $lt: end }, endDate: { $gt: start } }).lean();
+
+    if (r) throw taken(`This car is already rented from ${r.startDate} to ${r.endDate}. Choose other dates.`);
+
+    const d = await Booking.findOne({ car: car._id, kind: "test_drive", ...active, date: { $gte: start, $lt: end } }).lean();
+
+    if (d) throw taken(`A test drive is booked for this car on ${d.date} at ${d.time}. Choose other dates.`);
+}
+
+async function assertDriveFree(car, day, time) {
+    await assertNotSold(car);
+
+    const r = await Booking.findOne({ car: car._id, kind: "rental", ...active, startDate: { $lte: day }, endDate: { $gt: day } }).lean();
+
+    if (r) throw taken(`This car is rented from ${r.startDate} to ${r.endDate}. Choose another day.`);
+
+    const same = await Booking.find({ car: car._id, kind: "test_drive", ...active, date: day }).lean();
+
+    if (same.some((x) => x.time && Math.abs(minutes(x.time) - minutes(time)) < DRIVE_MINUTES)) {
+        throw taken("This time is already booked for a test drive. Choose another time.");
+    }
+}
+
+async function assertPurchasable(car) {
+    await assertNotSold(car);
+
+    const r = await Booking.findOne({ car: car._id, kind: "rental", ...active, endDate: { $gte: todayStr() } }).lean();
+
+    if (r) throw taken(`This car is booked for rental until ${r.endDate}, so it cannot be sold now.`);
+}
+
+// GET /cars/:id/availability  -> what is already taken, so the website can show it before the customer tries
+app.get("/api/v1/cars/:id/availability", route(async (req, res) => {
+    const car = await getCar(req.params.id);
+    const t = todayStr();
+
+    const [sold, rentals, drives] = await Promise.all([
+        Booking.exists({ car: car._id, kind: "purchase", ...active }),
+        Booking.find({ car: car._id, kind: "rental", ...active, endDate: { $gte: t } }).sort({ startDate: 1 }).lean(),
+        Booking.find({ car: car._id, kind: "test_drive", ...active, date: { $gte: t } }).sort({ date: 1, time: 1 }).lean()
+    ]);
+
+    res.json({
+        sold: !!sold,
+        rentals: rentals.map((r) => ({ start: r.startDate, end: r.endDate })),
+        testDrives: drives.map((d) => ({ date: d.date, time: d.time }))
+    });
+}));
+
 /* ---------- bookings ---------- */
 app.post("/api/v1/rentals", route(async (req, res) => {
     const b = req.body || {};
@@ -707,15 +797,25 @@ app.post("/api/v1/rentals", route(async (req, res) => {
         throw bad("A rental must be between 1 and 90 days");
     }
 
+    if (start < todayStr()) {
+        throw bad("The pick-up date cannot be in the past");
+    }
+
     let total = days * car.rent;
 
     if (days >= 7) {
         total = Math.round(total * 0.9);
     }
 
-    res.status(201).json(await saveBooking(who(req, b), {
-        kind: "rental", car: car._id, carName: car.name,
-        date: start, startDate: start, endDate: end, days, amount: total
+    const w = who(req, b);
+
+    res.status(201).json(await withCarLock(car.id, async () => {
+        await assertRentalFree(car, start, end);
+
+        return saveBooking(w, {
+            kind: "rental", car: car._id, carName: car.name,
+            date: start, startDate: start, endDate: end, days, amount: total
+        });
     }));
 }));
 
@@ -726,9 +826,23 @@ app.post("/api/v1/test-drives", route(async (req, res) => {
     const when = date(b.date, "date");
     const time = text(b.time, "time", 5);
 
-    res.status(201).json(await saveBooking(who(req, b), {
-        kind: "test_drive", car: car._id, carName: car.name,
-        date: when, time, amount: 0
+    if (!/^([01]\d|2[0-3]):[0-5]\d$/.test(time)) {
+        throw bad("time must look like 13:00");
+    }
+
+    if (when < todayStr()) {
+        throw bad("The date cannot be in the past");
+    }
+
+    const w = who(req, b);
+
+    res.status(201).json(await withCarLock(car.id, async () => {
+        await assertDriveFree(car, when, time);
+
+        return saveBooking(w, {
+            kind: "test_drive", car: car._id, carName: car.name,
+            date: when, time, amount: 0
+        });
     }));
 }));
 
@@ -737,10 +851,16 @@ app.post("/api/v1/purchases", route(async (req, res) => {
     const car = await getCar(b.carId);
     const pay = text(b.payment, "payment", 40);
 
-    res.status(201).json(await saveBooking(who(req, b), {
-        kind: "purchase", car: car._id, carName: car.name,
-        date: new Date().toISOString().slice(0, 10), paymentMethod: pay, amount: car.price
-    }, pay));
+    const w = who(req, b);
+
+    res.status(201).json(await withCarLock(car.id, async () => {
+        await assertPurchasable(car);
+
+        return saveBooking(w, {
+            kind: "purchase", car: car._id, carName: car.name,
+            date: todayStr(), paymentMethod: pay, amount: car.price
+        }, pay);
+    }));
 }));
 
 app.post("/api/v1/services", route(async (req, res) => {

@@ -59,6 +59,14 @@ Admin password: `seed` prints a random one once. To choose it: set `ADMIN_PASSWO
 
 Errors are JSON `{ "error": "message" }` with the right status code (400, 401, 403, 404, 409, 429).
 
+## Booking rules (no double booking)
+- **Rental:** a car cannot be rented for dates that overlap another active rental. The return day is free, so the next customer can pick it up that day.
+- **Test drive:** each one holds the car for 30 minutes; two test drives of the same car less than 30 minutes apart are refused. A car that is rented on that day cannot be test driven.
+- **Purchase:** a sold car cannot be bought, rented or test driven again, and a car with an upcoming rental cannot be sold.
+- Dates in the past are refused. Bookings with status `cancelled` free the car again (change `status` in the `bookings` collection).
+- Two customers clicking at the same moment are handled one after the other, so only one wins. (This lock lives in the server's memory, which is correct for one server instance.)
+- The website shows booked periods, greys out taken test-drive times and marks sold cars. `GET /api/v1/cars/:id/availability` gives the same information.
+
 ## Database (MongoDB, 10 collections)
 users, categories, cars, clients, bookings, payments, servicetypes, serviceappointments, notifications, favorites.
 
