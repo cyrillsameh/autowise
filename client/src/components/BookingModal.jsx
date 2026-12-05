@@ -1,7 +1,8 @@
 import { useEffect, useState } from "react";
-import { api, money } from "../api.js";
+import { api, money, uploadIdPhoto } from "../api.js";
 import { useAuth } from "../AuthContext.jsx";
 import { useForm } from "../hooks.js";
+import { MAX_PHOTO, okImageType, shrinkImage } from "../image.js";
 import { rules, today } from "../validators.js";
 import Field from "./Field.jsx";
 import Modal from "./Modal.jsx";
@@ -13,6 +14,7 @@ const TIMES = ["09:00", "11:00", "13:00", "15:00", "17:00"];
 
 const mins = (t) => Number(t.slice(0, 2)) * 60 + Number(t.slice(3, 5));
 const takenAt = (av, date, time) => !!av && !!date && av.testDrives.some((d) => d.date === date && Math.abs(mins(d.time) - mins(time)) < 30);
+const inDays = (n) => new Date(Date.now() + n * 864e5).toISOString().slice(0, 10);
 
 function days(start, end) {
   return start && end ? Math.round((new Date(end) - new Date(start)) / 864e5) : 0;
@@ -25,16 +27,22 @@ export default function BookingModal({ mode, car, onClose }) {
   const [busy, setBusy] = useState(false);
   const [serverError, setServerError] = useState("");
   const [av, setAv] = useState(null);   // what is already booked for this car
+  const [idFile, setIdFile] = useState(null);
+  const [idError, setIdError] = useState("");
+  const [preview, setPreview] = useState("");
 
   useEffect(() => {
-    api("/cars/" + car.id + "/availability").then(setAv).catch(() => setAv({ sold: false, rentals: [], testDrives: [] }));
+    api("/cars/" + car.id + "/availability").then(setAv).catch(() => setAv({ sold: false, reserved: false, rentals: [], testDrives: [] }));
   }, [car.id]);
 
+  useEffect(() => () => preview && URL.revokeObjectURL(preview), [preview]);
+
   const form = useForm(
-    { name: isCustomer ? user.name : "", phone: isCustomer ? user.phone : "", payment: PAYMENTS[0], start: "", end: "", date: "", time: TIMES[0] },
+    { name: isCustomer ? user.name : "", phone: isCustomer ? user.phone : "", payment: PAYMENTS[0], paperworkDate: "", start: "", end: "", date: "", time: TIMES[0] },
     {
       name: rules.name,
       phone: rules.phone,
+      paperworkDate: mode === "buy" ? (x) => (rules.futureDate(x) || (x > inDays(90) ? "Choose a date within the next 90 days" : "")) : () => "",
       start: mode === "rent" ? (x) => {
         const e = rules.futureDate(x);
         const hit = av && av.rentals.find((r) => r.start <= x && x < r.end);
@@ -59,21 +67,46 @@ export default function BookingModal({ mode, car, onClose }) {
   const v = form.values;
   const n = days(v.start, v.end);
   const quote = n >= 1 && n <= 90 ? Math.round(n * car.rent * (n >= 7 ? 0.9 : 1)) : null;
+  const unavailable = av && (av.sold || av.reserved);
+
+  function pickId(e) {
+    const f = e.target.files[0];
+    setIdError("");
+    setIdFile(null);
+    setPreview("");
+    if (!f) return;
+    if (!okImageType(f)) return setIdError("Choose a JPG, PNG or WebP photo");
+    setIdFile(f);
+    setPreview(URL.createObjectURL(f));
+  }
 
   async function submit(e) {
     e.preventDefault();
     setServerError("");
-    if (!form.validate()) return;
+    const formOk = form.validate();
+    if (mode === "buy" && !idFile) setIdError("Add a photo of your ID card");
+    if (!formOk || (mode === "buy" && !idFile)) return;
     setBusy(true);
 
     try {
       const base = { carId: car.id, name: v.name.trim(), phone: v.phone.trim() };
 
-      if (mode === "buy") await api("/purchases", { method: "POST", body: { ...base, payment: v.payment } });
-      if (mode === "rent") await api("/rentals", { method: "POST", body: { ...base, start: v.start, end: v.end } });
-      if (mode === "drive") await api("/test-drives", { method: "POST", body: { ...base, date: v.date, time: v.time } });
+      if (mode === "buy") {
+        const blob = await shrinkImage(idFile);
+        if (blob.size > MAX_PHOTO) throw new Error("The photo is larger than 5 MB");
+        const { id } = await uploadIdPhoto(blob);
+        await api("/purchases", { method: "POST", body: { ...base, payment: v.payment, paperworkDate: v.paperworkDate, idDocumentId: id } });
+        toast("Purchase request sent for " + car.name + ". The admin will review it.");
+      }
+      if (mode === "rent") {
+        await api("/rentals", { method: "POST", body: { ...base, start: v.start, end: v.end } });
+        toast("Rental booked: " + car.name);
+      }
+      if (mode === "drive") {
+        await api("/test-drives", { method: "POST", body: { ...base, date: v.date, time: v.time } });
+        toast("Test drive booked: " + car.name);
+      }
 
-      toast(TITLES[mode] + " booked: " + car.name);
       onClose(true);
     } catch (err) {
       setServerError(err.message);
@@ -85,16 +118,22 @@ export default function BookingModal({ mode, car, onClose }) {
   return (
     <Modal title={TITLES[mode] + ": " + car.name} onClose={() => onClose(false)}>
       {av && av.sold ? <p className="notice" role="alert">This car has already been sold and can no longer be booked.</p> : null}
+      {av && av.reserved ? <p className="notice" role="alert">This car is reserved: another purchase is waiting for the admin's approval.</p> : null}
+
       <form onSubmit={submit} noValidate className="formgrid">
         <Field label="Your name" {...form.bind("name")} readOnly={isCustomer} autoComplete="name" />
         <Field label="Phone" type="tel" {...form.bind("phone")} readOnly={isCustomer} autoComplete="tel" />
 
         {mode === "buy" ? (
           <>
-            <Field label="Payment" as="select" className="full" {...form.bind("payment")}>
+            <Field label="Payment" as="select" {...form.bind("payment")}>
               {PAYMENTS.map((p) => <option key={p}>{p}</option>)}
             </Field>
-            <p className="full summary">Price: <strong>{money(car.price)}</strong></p>
+            <Field label="Date to finish the paperwork" type="date" min={today()} max={inDays(90)} hint="The day you come to sign and collect the car." {...form.bind("paperworkDate")} />
+            <Field label="Photo of your ID card" type="file" accept="image/jpeg,image/png,image/webp" className="full" error={idError} onChange={pickId}
+              hint="JPG, PNG or WebP. Only the admin can see it." />
+            {preview ? <img className="idpreview full" src={preview} alt="Preview of the ID card you chose" /> : null}
+            <p className="full summary">Price: <strong>{money(car.price)}</strong>. Your purchase becomes final only after the admin approves it; you will see the answer in My bookings.</p>
           </>
         ) : null}
 
@@ -118,8 +157,8 @@ export default function BookingModal({ mode, car, onClose }) {
             <Field label="Date" type="date" min={today()} {...form.bind("date")} />
             <Field label="Time" as="select" {...form.bind("time")}>
               {TIMES.map((t) => {
-                const busy = takenAt(av, v.date, t);
-                return <option key={t} value={t} disabled={busy}>{busy ? t + " (booked)" : t}</option>;
+                const taken = takenAt(av, v.date, t);
+                return <option key={t} value={t} disabled={taken}>{taken ? t + " (booked)" : t}</option>;
               })}
             </Field>
           </>
@@ -129,7 +168,7 @@ export default function BookingModal({ mode, car, onClose }) {
 
         <div className="full actions">
           <button type="button" className="btn ghost" onClick={() => onClose(false)}>Cancel</button>
-          <button type="submit" className="btn" disabled={busy || !av || av.sold}>{busy ? "Saving..." : "Confirm"}</button>
+          <button type="submit" className="btn" disabled={busy || !av || unavailable}>{busy ? "Sending..." : mode === "buy" ? "Send purchase request" : "Confirm"}</button>
         </div>
       </form>
     </Modal>

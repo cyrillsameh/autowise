@@ -56,7 +56,7 @@ export default function Clients() {
                 <ul>
                   {c.records.map((r, i) => (
                     <li key={i}>
-                      <span><span className="tag">{r.kind}</span> {r.car}</span>
+                      <span><span className="tag">{r.kind}</span> {r.car}{r.status ? <span className="status wait"> {r.status}</span> : null}</span>
                       <span className="meta">{r.detail} · {r.date} · {money(r.amount)}{r.username ? " · " + r.username : ""}</span>
                     </li>
                   ))}

@@ -2,6 +2,7 @@ import { Route, Routes } from "react-router-dom";
 import Navbar from "./components/Navbar.jsx";
 import ProtectedRoute from "./components/ProtectedRoute.jsx";
 import Admin from "./pages/Admin.jsx";
+import Approvals from "./pages/Approvals.jsx";
 import Cars from "./pages/Cars.jsx";
 import Clients from "./pages/Clients.jsx";
 import Dashboard from "./pages/Dashboard.jsx";
@@ -24,6 +25,7 @@ export default function App() {
           <Route path="/my" element={<ProtectedRoute roles={["customer"]}><MyBookings /></ProtectedRoute>} />
           <Route path="/dashboard" element={<ProtectedRoute roles={STAFF}><Dashboard /></ProtectedRoute>} />
           <Route path="/clients" element={<ProtectedRoute roles={STAFF}><Clients /></ProtectedRoute>} />
+          <Route path="/approvals" element={<ProtectedRoute roles={["admin"]}><Approvals /></ProtectedRoute>} />
           <Route path="/admin" element={<ProtectedRoute roles={["admin"]}><Admin /></ProtectedRoute>} />
           <Route path="*" element={<ProtectedRoute><Cars /></ProtectedRoute>} />
         </Routes>

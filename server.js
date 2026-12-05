@@ -2,7 +2,7 @@ require("dotenv").config();
 
 const mongoose = require("mongoose");
 const connectDB = require("./config/db");
-const { User, Category, Car, Client, Booking, Payment, ServiceType, ServiceAppointment, Notification, Favorite } = require("./models");
+const { User, Category, Car, Client, Booking, Payment, ServiceType, ServiceAppointment, Notification, Favorite, IdDocument } = require("./models");
 
 const express = require("express");
 const fs = require("fs");
@@ -59,10 +59,11 @@ function escapeRegex(value) {
     return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 }
 
+const PURCHASE_STATUS = { pending: "Pending approval", confirmed: "Approved", completed: "Approved", rejected: "Rejected", cancelled: "Cancelled" };
 const KIND_LABEL = { rental: "Rental", test_drive: "Test drive", purchase: "Purchase", service: "Service" };
 
 // Cars: the website expects { id, name, type, price, rent, image }
-const carOut = (c, sold = false) => ({ id: c.id, name: c.name, type: c.category ? c.category.name : "", price: c.price, rent: c.rent, image: c.image, sold });
+const carOut = (c, sold = false, reserved = false) => ({ id: c.id, name: c.name, type: c.category ? c.category.name : "", price: c.price, rent: c.rent, image: c.image, sold, reserved });
 
 async function getCar(id) {
     const car = await Car.findOne({ id: Number(id) }).populate("category", "name").lean();
@@ -82,8 +83,10 @@ function recordOut(x, isService) {
         kind = "service"; car = x.vehicle; detail = x.serviceName;
     } else {
         kind = x.kind; car = x.carName;
-        detail = x.kind === "rental" ? `${x.startDate} to ${x.endDate}` : x.kind === "test_drive" ? x.time : x.paymentMethod;
+        detail = x.kind === "rental" ? `${x.startDate} to ${x.endDate}` : x.kind === "test_drive" ? x.time : `${x.paymentMethod}${x.paperworkDate ? " · paperwork on " + x.paperworkDate : ""}`;
     }
+
+    const purchase = !isService && x.kind === "purchase";
 
     return {
         kind: KIND_LABEL[kind],
@@ -92,6 +95,8 @@ function recordOut(x, isService) {
         date: x.date,
         amount: isService ? x.price : x.amount,
         username: x.user && x.user.username ? x.user.username : undefined,
+        status: purchase ? PURCHASE_STATUS[x.status] || x.status : undefined,   // only purchases need approval
+        note: purchase && x.decisionNote ? x.decisionNote : undefined,
         createdAt: x.createdAt
     };
 }
@@ -135,7 +140,7 @@ async function saveBooking(w, data, paymentMethod) {
 
     await notify(w.userId, KIND_LABEL[data.kind] + " booked", `${data.carName} - ${data.date}`);
 
-    return { record: recordOut(booking, false), client: { name: client.name, phone: client.phone } };
+    return { record: recordOut(booking, false), client: { name: client.name, phone: client.phone }, bookingId: booking._id };
 }
 
 /* ---------- async route wrapper ---------- */
@@ -529,15 +534,16 @@ app.get("/api/v1/cars", route(async (req, res) => {
     const sorts = { price_asc: { price: 1 }, price_desc: { price: -1 }, name: { name: 1 }, newest: { id: -1 } };
     const sort = sorts[req.query.sort] || { id: 1 };
 
-    const [cars, total, soldIds] = await Promise.all([
+    const [cars, total, soldIds, reservedIds] = await Promise.all([
         Car.find(filter).populate("category", "name").sort(sort).skip(p.skip).limit(p.limit).lean(),
         Car.countDocuments(filter),
-        Booking.distinct("car", { kind: "purchase", ...active })
+        Booking.distinct("car", { kind: "purchase", status: { $in: ["confirmed", "completed"] } }),
+        Booking.distinct("car", { kind: "purchase", status: "pending" })
     ]);
 
-    const sold = new Set(soldIds.map(String));
+    const sold = new Set(soldIds.map(String)), reserved = new Set(reservedIds.map(String));
 
-    res.json(pageOut(cars.map((c) => carOut(c, sold.has(String(c._id)))), total, p));
+    res.json(pageOut(cars.map((c) => carOut(c, sold.has(String(c._id)), reserved.has(String(c._id)))), total, p));
 }));
 
 app.post("/api/v1/cars", requireRole("admin"), route(async (req, res) => {
@@ -642,13 +648,13 @@ app.get("/api/v1/clients", requireRole("admin", "staff"), route(async (req, res)
 
 /* ---------- dashboard numbers (staff and admin) ---------- */
 app.get("/api/v1/stats", requireRole("admin", "staff"), route(async (req, res) => {
-    const live = { status: { $ne: "cancelled" } };
+    const live = { status: { $nin: ["cancelled", "rejected"] } };
 
-    const [cars, clients, users, bookings, appointments, byKind, bookingMonths, serviceMonths, topCars, byCategory] = await Promise.all([
-        Car.countDocuments(), Client.countDocuments(), User.countDocuments(),
+    const [cars, clients, users, pendingPurchases, bookings, appointments, byKind, bookingMonths, serviceMonths, topCars, byCategory] = await Promise.all([
+        Car.countDocuments(), Client.countDocuments(), User.countDocuments(), Booking.countDocuments({ kind: "purchase", status: "pending" }),
         Booking.countDocuments(live), ServiceAppointment.countDocuments(live),
-        Booking.aggregate([{ $match: live }, { $group: { _id: "$kind", count: { $sum: 1 }, revenue: { $sum: "$amount" } } }]),
-        Booking.aggregate([{ $match: live }, { $group: { _id: { $substrCP: ["$date", 0, 7] }, revenue: { $sum: "$amount" }, count: { $sum: 1 } } }]),
+        Booking.aggregate([{ $match: live }, { $group: { _id: "$kind", count: { $sum: 1 }, revenue: { $sum: { $cond: [{ $and: [{ $eq: ["$kind", "purchase"] }, { $eq: ["$status", "pending"] }] }, 0, "$amount"] } } } }]),
+        Booking.aggregate([{ $match: live }, { $group: { _id: { $substrCP: ["$date", 0, 7] }, revenue: { $sum: { $cond: [{ $and: [{ $eq: ["$kind", "purchase"] }, { $eq: ["$status", "pending"] }] }, 0, "$amount"] } }, count: { $sum: 1 } } }]),
         ServiceAppointment.aggregate([{ $match: live }, { $group: { _id: { $substrCP: ["$date", 0, 7] }, revenue: { $sum: "$price" }, count: { $sum: 1 } } }]),
         Booking.aggregate([{ $match: live }, { $group: { _id: "$carName", count: { $sum: 1 } } }, { $sort: { count: -1 } }, { $limit: 5 }]),
         Car.aggregate([{ $group: { _id: "$category", count: { $sum: 1 } } }, { $lookup: { from: "categories", localField: "_id", foreignField: "_id", as: "c" } }])
@@ -670,7 +676,7 @@ app.get("/api/v1/stats", requireRole("admin", "staff"), route(async (req, res) =
 
     res.json({
         totals: {
-            cars, clients, users,
+            cars, clients, users, pendingPurchases,
             bookings: bookings + appointments,
             revenue: kindRows.reduce((t, k) => t + k.revenue, 0)
         },
@@ -696,7 +702,7 @@ app.get("/api/v1/my", requireRole("customer"), route(async (req, res) => {
 }));
 
 /* ---------- availability: one car can only be in one place at a time ---------- */
-const active = { status: { $ne: "cancelled" } };            // cancelled bookings free the car again
+const active = { status: { $nin: ["cancelled", "rejected"] } };   // cancelled or rejected bookings free the car again
 const todayStr = () => new Date().toISOString().slice(0, 10);
 const minutes = (t) => Number(t.slice(0, 2)) * 60 + Number(t.slice(3, 5));
 const DRIVE_MINUTES = 30;                                   // a test drive takes the car for 30 minutes
@@ -724,8 +730,10 @@ async function withCarLock(key, fn) {
 const taken = (msg) => new HttpError(409, msg);
 
 async function assertNotSold(car) {
-    if (await Booking.exists({ car: car._id, kind: "purchase", ...active })) {
-        throw taken("This car has already been sold");
+    const p = await Booking.findOne({ car: car._id, kind: "purchase", ...active }).lean();
+
+    if (p) {
+        throw taken(p.status === "pending" ? "This car is reserved: another purchase is waiting for the admin's approval" : "This car has already been sold");
     }
 }
 
@@ -769,14 +777,15 @@ app.get("/api/v1/cars/:id/availability", route(async (req, res) => {
     const car = await getCar(req.params.id);
     const t = todayStr();
 
-    const [sold, rentals, drives] = await Promise.all([
-        Booking.exists({ car: car._id, kind: "purchase", ...active }),
+    const [purchase, rentals, drives] = await Promise.all([
+        Booking.findOne({ car: car._id, kind: "purchase", ...active }).lean(),
         Booking.find({ car: car._id, kind: "rental", ...active, endDate: { $gte: t } }).sort({ startDate: 1 }).lean(),
         Booking.find({ car: car._id, kind: "test_drive", ...active, date: { $gte: t } }).sort({ date: 1, time: 1 }).lean()
     ]);
 
     res.json({
-        sold: !!sold,
+        sold: !!purchase && purchase.status !== "pending",
+        reserved: !!purchase && purchase.status === "pending",
         rentals: rentals.map((r) => ({ start: r.startDate, end: r.endDate })),
         testDrives: drives.map((d) => ({ date: d.date, time: d.time }))
     });
@@ -846,21 +855,167 @@ app.post("/api/v1/test-drives", route(async (req, res) => {
     }));
 }));
 
+/* ---------- buying a car: paperwork date + ID card photo + admin approval ---------- */
+
+// Step 1: the buyer uploads a photo of the ID card (raw image bytes). It stays private.
+app.post(
+    "/api/v1/id-documents",
+    express.raw({ type: ["image/jpeg", "image/png", "image/webp"], limit: "5mb" }),
+    route(async (req, res) => {
+        if (!Buffer.isBuffer(req.body) || !req.body.length) {
+            throw bad("Choose a JPG, PNG or WebP photo of the ID card (max 5 MB)");
+        }
+
+        const ext = imageType(req.body);
+
+        if (!ext) {
+            throw bad("That file is not a valid JPG, PNG or WebP image");
+        }
+
+        if (await IdDocument.countDocuments({ owner: req.user.id, attached: false }) >= 5) {
+            throw new HttpError(429, "Too many unused ID photos. Finish a purchase first.");
+        }
+
+        const doc = await IdDocument.create({
+            owner: req.user.id,
+            contentType: ext === "jpg" ? "image/jpeg" : "image/" + ext,
+            size: req.body.length,
+            data: req.body
+        });
+
+        res.status(201).json({ id: doc._id });
+    })
+);
+
+// Step 2: the purchase itself. It waits for the admin ("pending") and the car is reserved meanwhile.
 app.post("/api/v1/purchases", route(async (req, res) => {
     const b = req.body || {};
     const car = await getCar(b.carId);
     const pay = text(b.payment, "payment", 40);
+    const paperwork = date(b.paperworkDate, "paperworkDate");
+
+    if (paperwork < todayStr()) {
+        throw bad("The paperwork date cannot be in the past");
+    }
+
+    if (paperwork > new Date(Date.now() + 90 * 864e5).toISOString().slice(0, 10)) {
+        throw bad("Choose a paperwork date within the next 90 days");
+    }
+
+    const doc = mongoose.isValidObjectId(b.idDocumentId)
+        ? await IdDocument.findOne({ _id: b.idDocumentId, owner: req.user.id, attached: false })
+        : null;
+
+    if (!doc) {
+        throw bad("Upload a photo of the ID card first");
+    }
 
     const w = who(req, b);
 
-    res.status(201).json(await withCarLock(car.id, async () => {
+    const result = await withCarLock(car.id, async () => {
         await assertPurchasable(car);
 
-        return saveBooking(w, {
-            kind: "purchase", car: car._id, carName: car.name,
-            date: todayStr(), paymentMethod: pay, amount: car.price
+        const saved = await saveBooking(w, {
+            kind: "purchase", car: car._id, carName: car.name, status: "pending",
+            date: todayStr(), paperworkDate: paperwork, paymentMethod: pay, amount: car.price
         }, pay);
-    }));
+
+        await IdDocument.updateOne({ _id: doc._id }, { booking: saved.bookingId, attached: true });
+
+        return saved;
+    });
+
+    res.status(201).json(result);
+}));
+
+const PURCHASE_FILTERS = { pending: ["pending"], approved: ["confirmed", "completed"], rejected: ["rejected"] };
+
+// GET /purchases?status=pending|approved|rejected&page=1  (admin): the approvals list
+app.get("/api/v1/purchases", requireRole("admin"), route(async (req, res) => {
+    const p = pageOf(req, 10);
+    const statuses = PURCHASE_FILTERS[req.query.status] || PURCHASE_FILTERS.pending;
+    const filter = { kind: "purchase", status: { $in: statuses } };
+
+    const [list, total] = await Promise.all([
+        Booking.find(filter).populate("client", "name phone").populate("user", "username").sort({ createdAt: -1 }).skip(p.skip).limit(p.limit).lean(),
+        Booking.countDocuments(filter)
+    ]);
+
+    const withPhoto = new Set((await IdDocument.distinct("booking", { booking: { $in: list.map((x) => x._id) } })).map(String));
+
+    res.json(pageOut(list.map((x) => ({
+        id: x._id,
+        car: x.carName,
+        clientName: x.client ? x.client.name : "",
+        clientPhone: x.client ? x.client.phone : "",
+        username: x.user ? x.user.username : "",
+        amount: x.amount,
+        paymentMethod: x.paymentMethod || "",
+        paperworkDate: x.paperworkDate || "",
+        status: PURCHASE_STATUS[x.status] || x.status,
+        note: x.decisionNote || "",
+        hasIdPhoto: withPhoto.has(String(x._id)),
+        createdAt: x.createdAt
+    })), total, p));
+}));
+
+// POST /purchases/:id/decision  { decision: "approve" | "reject", note }  (admin)
+app.post("/api/v1/purchases/:id/decision", requireRole("admin"), route(async (req, res) => {
+    const b = req.body || {};
+
+    if (!mongoose.isValidObjectId(req.params.id)) throw bad("invalid id");
+    if (b.decision !== "approve" && b.decision !== "reject") throw bad('decision must be "approve" or "reject"');
+
+    const note = b.note ? String(b.note).replace(/[<>]/g, "").trim().slice(0, 200) : "";
+    const approve = b.decision === "approve";
+
+    // only a purchase that is still waiting can be decided, and only once
+    const booking = await Booking.findOneAndUpdate(
+        { _id: req.params.id, kind: "purchase", status: "pending" },
+        { $set: { status: approve ? "confirmed" : "rejected", decisionNote: note, decidedBy: req.user.id, decidedAt: new Date() } },
+        { returnDocument: "after" }
+    );
+
+    if (!booking) {
+        if (await Booking.exists({ _id: req.params.id, kind: "purchase" })) throw new HttpError(409, "This purchase was already decided");
+        throw new HttpError(404, "Purchase not found");
+    }
+
+    if (!approve) {
+        await Payment.updateMany({ booking: booking._id }, { status: "cancelled" });   // the car is free again
+    }
+
+    await notify(
+        booking.user,
+        approve ? "Purchase approved" : "Purchase rejected",
+        approve ? `Your purchase of ${booking.carName} was approved. Please come on ${booking.paperworkDate} with your ID to finish the paperwork.`
+            : `Your purchase of ${booking.carName} was rejected.${note ? " Reason: " + note : ""}`
+    );
+
+    res.json({ id: booking._id, status: PURCHASE_STATUS[booking.status] });
+}));
+
+// GET /purchases/:id/id-photo : only the admin and the buyer himself may look at the ID card
+app.get("/api/v1/purchases/:id/id-photo", route(async (req, res) => {
+    if (!mongoose.isValidObjectId(req.params.id)) throw bad("invalid id");
+
+    const booking = await Booking.findOne({ _id: req.params.id, kind: "purchase" }).lean();
+
+    if (!booking) throw new HttpError(404, "Purchase not found");
+
+    const owner = booking.user && String(booking.user) === String(req.user.id);
+
+    if (req.user.role !== "admin" && !owner) {
+        throw new HttpError(403, "You do not have permission to do this");
+    }
+
+    const doc = await IdDocument.findOne({ booking: booking._id });
+
+    if (!doc) throw new HttpError(404, "No ID photo was uploaded for this purchase");
+
+    res.setHeader("Content-Type", doc.contentType);
+    res.setHeader("Cache-Control", "private, no-store");
+    res.send(doc.data);
 }));
 
 app.post("/api/v1/services", route(async (req, res) => {
@@ -1008,6 +1163,11 @@ app.use((err, req, res, next) => {
 fs.mkdirSync(UPLOAD_DIR, { recursive: true });
 
 connectDB()
+    .then(async () => {
+        // purchases made before the approval step existed have no paperwork date: treat them as already approved
+        const old = await Booking.updateMany({ kind: "purchase", status: "pending", paperworkDate: { $exists: false } }, { status: "confirmed" });
+        if (old.modifiedCount) console.log(`${old.modifiedCount} older purchase(s) marked as approved`);
+    })
     .then(() => {
         app.listen(PORT, () => {
             console.log(`Kestrel Motors running at http://localhost:${PORT}`);

@@ -24,6 +24,7 @@ export default function Navbar() {
         {user.role === "customer" ? <NavLink to="/my" onClick={close}>My bookings</NavLink> : null}
         {staffish ? <NavLink to="/dashboard" onClick={close}>Dashboard</NavLink> : null}
         {staffish ? <NavLink to="/clients" onClick={close}>Clients</NavLink> : null}
+        {user.role === "admin" ? <NavLink to="/approvals" onClick={close}>Approvals</NavLink> : null}
         {user.role === "admin" ? <NavLink to="/admin" onClick={close}>Admin</NavLink> : null}
         <span className="who">{user.name} ({user.role})</span>
         <button type="button" className="btn ghost small" onClick={async () => { close(); await logout(); navigate("/login"); }}>Log out</button>

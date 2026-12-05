@@ -5,7 +5,7 @@ const paymentSchema = new mongoose.Schema({
     booking: { type: mongoose.Schema.Types.ObjectId, ref: "Booking", required: true, index: true },
     amount: { type: Number, required: true, min: 0 },
     method: { type: String, default: "" },
-    status: { type: String, enum: ["pending", "paid", "refunded"], default: "pending" },
+    status: { type: String, enum: ["pending", "paid", "refunded", "cancelled"], default: "pending" },
     legacyKey: { type: String, default: undefined }
 }, { timestamps: true });
 

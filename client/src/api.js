@@ -25,6 +25,23 @@ export function uploadPhoto(file) {
   return send(V1 + "/uploads", { method: "POST", credentials: "include", headers: { "Content-Type": file.type }, body: file });
 }
 
+// The buyer's ID card photo (private; only the admin can look at it later).
+export function uploadIdPhoto(blob) {
+  return send(V1 + "/id-documents", { method: "POST", credentials: "include", headers: { "Content-Type": blob.type }, body: blob });
+}
+
+// Loads a private image (needs the login cookie, so an <img src> would not do) and returns a local URL for it.
+export async function fetchImage(path) {
+  let res;
+  try {
+    res = await fetch(V1 + path, { credentials: "include" });
+  } catch (e) {
+    throw new ApiError("Cannot reach the server. Is it running?", 0);
+  }
+  if (!res.ok) throw new ApiError(res.status === 404 ? "No photo was uploaded" : "You cannot view this photo", res.status);
+  return URL.createObjectURL(await res.blob());
+}
+
 async function send(url, opts, isAuthCall = false) {
   let res;
 

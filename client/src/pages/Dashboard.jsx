@@ -1,12 +1,15 @@
 import { useEffect, useState } from "react";
 import { Bar, BarChart, CartesianGrid, Cell, Legend, Pie, PieChart, ResponsiveContainer, Tooltip, XAxis, YAxis } from "recharts";
+import { Link } from "react-router-dom";
 import { api, money } from "../api.js";
+import { useAuth } from "../AuthContext.jsx";
 import { ErrorBox, Loading } from "../components/State.jsx";
 
 const COLORS = ["#f2b134", "#2a9d8f", "#4f8cff", "#e76f51", "#9b6bff", "#6c7a89"];
 const num = (n) => Number(n).toLocaleString("en-US");
 
 export default function Dashboard() {
+  const { user } = useAuth();
   const [s, setS] = useState(null);
   const [error, setError] = useState("");
   const [n, setN] = useState(0);
@@ -32,6 +35,7 @@ export default function Dashboard() {
         <div className="stat"><span>Clients</span><strong>{num(t.clients)}</strong></div>
         <div className="stat"><span>Cars</span><strong>{num(t.cars)}</strong></div>
         <div className="stat"><span>Accounts</span><strong>{num(t.users)}</strong></div>
+        <div className="stat"><span>Purchases waiting</span><strong>{num(t.pendingPurchases || 0)}</strong>{user.role === "admin" ? <Link to="/approvals">Review them</Link> : null}</div>
       </div>
 
       <div className="charts">

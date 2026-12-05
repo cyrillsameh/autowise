@@ -8,5 +8,6 @@ module.exports = {
     ServiceType: require("./ServiceType"),
     ServiceAppointment: require("./ServiceAppointment"),
     Notification: require("./Notification"),
-    Favorite: require("./Favorite")
+    Favorite: require("./Favorite"),
+    IdDocument: require("./IdDocument")
 };

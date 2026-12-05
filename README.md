@@ -50,6 +50,10 @@ Admin password: `seed` prints a random one once. To choose it: set `ADMIN_PASSWO
 | POST | /uploads (raw image) | admin |
 | GET | /categories, /service-types | any user |
 | POST | /purchases, /rentals, /test-drives, /services | any user |
+| POST | /id-documents (raw image) | any user: ID card photo for a purchase |
+| GET | /purchases?status=pending/approved/rejected | admin: approvals list |
+| POST | /purchases/:id/decision {decision, note} | admin: approve or reject |
+| GET | /purchases/:id/id-photo | admin or the buyer only |
 | GET | /my | customer |
 | GET | /clients?page&limit&q&kind | staff, admin |
 | GET | /stats | staff, admin |
@@ -59,16 +63,24 @@ Admin password: `seed` prints a random one once. To choose it: set `ADMIN_PASSWO
 
 Errors are JSON `{ "error": "message" }` with the right status code (400, 401, 403, 404, 409, 429).
 
+## Buying a car: ID card and admin approval
+1. In the website the customer presses **Buy**, chooses the payment method, the date to finish the paperwork, and adds a photo of the ID card (shrunk in the browser before upload).
+2. The purchase is saved as *Pending approval*. The ID photo is stored in MongoDB (`iddocuments`), **not** in a public folder, and can only be opened by the admin and by the buyer (`/purchases/:id/id-photo`).
+3. The admin opens **Approvals**, looks at the buyer, price, paperwork date and ID photo, and presses Approve or Reject (with a reason).
+4. The customer sees *Approved* / *Rejected* (and the reason) in **My bookings** plus a notification. Staff can enter purchases for walk-in clients but only the admin can decide.
+5. Purchases created before this feature existed are marked as approved automatically when the server starts.
+6. An ID photo that was uploaded but never used in a purchase is deleted after 24 hours.
+
 ## Booking rules (no double booking)
 - **Rental:** a car cannot be rented for dates that overlap another active rental. The return day is free, so the next customer can pick it up that day.
 - **Test drive:** each one holds the car for 30 minutes; two test drives of the same car less than 30 minutes apart are refused. A car that is rented on that day cannot be test driven.
-- **Purchase:** a sold car cannot be bought, rented or test driven again, and a car with an upcoming rental cannot be sold.
+- **Purchase:** the buyer picks the date to finish the paperwork and uploads a photo of the ID card; the purchase then waits ("Pending approval") for the admin. While it waits the car is **Reserved**; after approval it is **Sold**; if the admin rejects it the car is free again. A sold or reserved car cannot be bought, rented or test driven, and a car with an upcoming rental cannot be sold.
 - Dates in the past are refused. Bookings with status `cancelled` free the car again (change `status` in the `bookings` collection).
 - Two customers clicking at the same moment are handled one after the other, so only one wins. (This lock lives in the server's memory, which is correct for one server instance.)
 - The website shows booked periods, greys out taken test-drive times and marks sold cars. `GET /api/v1/cars/:id/availability` gives the same information.
 
-## Database (MongoDB, 10 collections)
-users, categories, cars, clients, bookings, payments, servicetypes, serviceappointments, notifications, favorites.
+## Database (MongoDB, 11 collections)
+users, categories, cars, clients, bookings, payments, servicetypes, serviceappointments, notifications, favorites, iddocuments.
 
 category 1-N cars - client 1-N bookings - car 1-N bookings - booking 1-N payments -
 client 1-N service appointments - user 1-N notifications - users N-N cars (favorites).
